@@ -1,0 +1,7 @@
+{
+    "targets": [
+        "96.127.114.208",
+        "15.200.181.93"
+    ],
+    "comment": "Manual trigger for bosah_devboxV2_govCloud_ec2 (96.127.114.208) and code-server-devbox (15.200.181.93)"
+}

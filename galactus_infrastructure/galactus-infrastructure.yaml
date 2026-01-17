@@ -1,0 +1,446 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Project Galactus - Automated Vulnerability Scanner Infrastructure'
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+    Description: Deployment environment
+  ProjectName:
+    Type: String
+    Default: galactus
+    Description: Project identifier
+  AdminEmail1:
+    Type: String
+    Default: namdi.jo@gmail.com
+    Description: Primary admin email for notifications
+  AdminEmail2:
+    Type: String
+    Default: cmbosah@gmail.com
+    Description: Secondary admin email for notifications
+  LambdaCodeBucket:
+    Type: String
+    Default: galactus-bucket-2026
+    Description: Existing S3 bucket containing Lambda deployment packages
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for Lambda functions requiring network access
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for Lambda execution
+  ScanSchedule:
+    Type: String
+    Default: cron(0 2 * * ? *)
+    Description: EventBridge cron expression for scheduled scans (UTC)
+
+Resources:
+  # -------------------------------------------------------------------------
+  # S3 Buckets
+  # -------------------------------------------------------------------------
+  GalactusVulnReportBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: galactus-vuln-report-bucket
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldReports
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER
+                TransitionInDays: 90
+            ExpirationInDays: 365
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataClassification
+          Value: CUI
+
+  GalactusVulnReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref GalactusVulnReportBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceSSL
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${GalactusVulnReportBucket}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${GalactusVulnReportBucket}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # -------------------------------------------------------------------------
+  # SNS Topics
+  # -------------------------------------------------------------------------
+  GalactusAdminSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: GalactusAdminSNSTopic
+      DisplayName: Galactus Admin Notifications
+
+  GalactusCriticalAlertSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: GalactusCriticalAlertSNSTopic
+      DisplayName: Galactus Critical Alerts
+
+  GalactusAdminEmail1Subscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GalactusAdminSNSTopic
+      Protocol: email
+      Endpoint: !Ref AdminEmail1
+
+  GalactusAdminEmail2Subscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GalactusAdminSNSTopic
+      Protocol: email
+      Endpoint: !Ref AdminEmail2
+
+  GalactusCriticalEmail1Subscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GalactusCriticalAlertSNSTopic
+      Protocol: email
+      Endpoint: !Ref AdminEmail1
+
+  GalactusCriticalEmail2Subscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GalactusCriticalAlertSNSTopic
+      Protocol: email
+      Endpoint: !Ref AdminEmail2
+
+  # -------------------------------------------------------------------------
+  # SQS Queues
+  # -------------------------------------------------------------------------
+  GalactusDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: galactus-dlq-queue
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+
+  GalactusScanJobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: galactus-scan-job-queue
+      VisibilityTimeout: 960
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId: alias/aws/sqs
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GalactusDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  GalactusScanResultsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: galactus-scan-results-queue
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId: alias/aws/sqs
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GalactusDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  GalactusEnrichedResultsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: galactus-enriched-results-queue
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId: alias/aws/sqs
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GalactusDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # -------------------------------------------------------------------------
+  # IAM Roles
+  # -------------------------------------------------------------------------
+  GalactusLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GalactusRole-Lambda-Components
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: GalactusPolicy-CombinedAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeNetworkInterfaces
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/galactus/*'
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !GetAtt GalactusScanJobQueue.Arn
+                  - !GetAtt GalactusScanResultsQueue.Arn
+                  - !GetAtt GalactusEnrichedResultsQueue.Arn
+                  - !GetAtt GalactusDeadLetterQueue.Arn
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt GalactusVulnReportBucket.Arn
+                  - !Sub '${GalactusVulnReportBucket.Arn}/*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  - !Ref GalactusAdminSNSTopic
+                  - !Ref GalactusCriticalAlertSNSTopic
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'cloudwatch:namespace': 'Galactus/Vulnerabilities'
+
+  # -------------------------------------------------------------------------
+  # Security Group
+  # -------------------------------------------------------------------------
+  GalactusLambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Galactus Lambda functions
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all egress for Nmap and API access
+
+  # -------------------------------------------------------------------------
+  # Lambda Functions
+  # -------------------------------------------------------------------------
+  GalactusVulnScannerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: galactus-vuln-scanner-lambda
+      Handler: vuln_scanner.lambda_handler
+      Role: !GetAtt GalactusLambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: galactus-vuln-scanner-lambda.zip
+      Runtime: python3.11
+      Timeout: 900
+      MemorySize: 1024
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref GalactusLambdaSecurityGroup
+        SubnetIds: !Ref SubnetIds
+      Environment:
+        Variables:
+          SCAN_RESULTS_QUEUE_URL: !Ref GalactusScanResultsQueue
+          LOG_LEVEL: INFO
+
+  GalactusCVELookupLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: galactus-cve-lookup-lambda
+      Handler: cve_lookup.lambda_handler
+      Role: !GetAtt GalactusLambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: galactus-cve-lookup-lambda.zip
+      Runtime: python3.11
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          NVD_API_ENDPOINT: 'https://services.nvd.nist.gov/rest/json/cves/2.0'
+          ENRICHED_QUEUE_URL: !Ref GalactusEnrichedResultsQueue
+          LOG_LEVEL: INFO
+
+  GalactusReportGeneratorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: galactus-report-generator-lambda
+      Handler: report_generator.lambda_handler
+      Role: !GetAtt GalactusLambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: galactus-report-generator-lambda.zip
+      Runtime: python3.11
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          REPORT_BUCKET: !Ref GalactusVulnReportBucket
+          NOTIFICATION_TOPIC_ARN: !Ref GalactusAdminSNSTopic
+          CRITICAL_ALERT_TOPIC_ARN: !Ref GalactusCriticalAlertSNSTopic
+          LOG_LEVEL: INFO
+
+  GalactusNotificationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: galactus-notification-lambda
+      Handler: notification_handler.lambda_handler
+      Role: !GetAtt GalactusLambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: galactus-notification-lambda.zip
+      Runtime: python3.11
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          ADMIN_TOPIC_ARN: !Ref GalactusAdminSNSTopic
+          CRITICAL_TOPIC_ARN: !Ref GalactusCriticalAlertSNSTopic
+          LOG_LEVEL: INFO
+
+  # -------------------------------------------------------------------------
+  # Parameter Store
+  # -------------------------------------------------------------------------
+  GalactusScanTargetsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /galactus/config/scan-targets
+      Type: StringList
+      Value: 10.0.0.0/16
+      Description: CIDR ranges to scan for vulnerabilities
+
+  GalactusScanPortsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /galactus/config/scan-ports
+      Type: String
+      Value: '22,80,443,3389,8080'
+      Description: Ports to scan (comma-separated)
+
+  # -------------------------------------------------------------------------
+  # Event Source Mappings & Triggers
+  # -------------------------------------------------------------------------
+  GalactusResultsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      BatchSize: 1
+      EventSourceArn: !GetAtt GalactusScanResultsQueue.Arn
+      FunctionName: !Ref GalactusCVELookupLambda
+      Enabled: true
+
+  GalactusEnrichedEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      BatchSize: 1
+      EventSourceArn: !GetAtt GalactusEnrichedResultsQueue.Arn
+      FunctionName: !Ref GalactusReportGeneratorLambda
+      Enabled: true
+
+  GalactusScheduledScanRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: galactus-scheduled-scan-rule
+      Description: Trigger daily vulnerability scan
+      ScheduleExpression: !Ref ScanSchedule
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt GalactusVulnScannerLambda.Arn
+          Id: GalactusScanTarget
+
+  GalactusScheduledScanPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GalactusVulnScannerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GalactusScheduledScanRule.Arn
+
+  # -------------------------------------------------------------------------
+  # CloudWatch Dashboard & Alarms
+  # -------------------------------------------------------------------------
+  GalactusVulnerabilityDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: Galactus-Vulnerability-Dashboard
+      DashboardBody: '{"widgets":[{"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"metrics":[["Galactus/Vulnerabilities","CriticalCount",{"color":"#d62728"}],["Galactus/Vulnerabilities","HighCount",{"color":"#ff7f0e"}]],"view":"timeSeries","stacked":false,"region":"us-gov-west-1","title":"Total Vulnerabilities by Severity"}},{"type":"text","x":0,"y":6,"width":24,"height":3,"properties":{"markdown":"## Automated Vulnerability Scanner Dashboard\n**Scan Schedule:** Daily at 2:00 AM UTC\n"}}]}'
+
+  GalactusCriticalVulnAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: galactus-alarm-critical-vuln-detected
+      MetricName: CriticalCount
+      Namespace: Galactus/Vulnerabilities
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref GalactusCriticalAlertSNSTopic
+      TreatMissingData: notBreaching
+
+  GalactusHighVulnAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: galactus-alarm-high-vuln-threshold
+      MetricName: HighCount
+      Namespace: Galactus/Vulnerabilities
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref GalactusAdminSNSTopic
+      TreatMissingData: notBreaching
+
+Outputs:
+  GalactusVulnReportBucketName:
+    Value: !Ref GalactusVulnReportBucket
+    Description: Name of the vulnerability report bucket
+  GalactusVulnReportBucketArn:
+    Value: !GetAtt GalactusVulnReportBucket.Arn
+    Description: ARN of the vulnerability report bucket
+  GalactusAdminSNSTopicArn:
+    Value: !Ref GalactusAdminSNSTopic
+    Description: ARN of the Admin SNS Topic
+  GalactusScanJobQueueUrl:
+    Value: !Ref GalactusScanJobQueue
+    Description: URL of the Scan Job Queue

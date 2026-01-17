@@ -1,0 +1,2 @@
+boto3>=1.28.0
+python-nmap>=0.7.1
